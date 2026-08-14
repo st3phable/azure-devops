@@ -36,6 +36,7 @@ jobs:
         id: azure-auth
         shell: bash
         env:
+          AZURE_CLIENT_ID: ${{ env.AZURE_CLIENT_ID }}
           AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
         run: |
           if [ -n "$AZURE_CLIENT_ID" ]; then
