@@ -32,8 +32,27 @@ jobs:
       - name: Install azd
         uses: Azure/setup-azd@v2
 
+      - name: Check Azure authentication configuration
+        id: azure-auth
+        shell: bash
+        env:
+          AZURE_CLIENT_ID: ${{ env.AZURE_CLIENT_ID }}
+          AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
+        run: |
+          if [ -n "$AZURE_CLIENT_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "method=federated" >> "$GITHUB_OUTPUT"
+          elif [ -n "$AZURE_CREDENTIALS" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "method=client" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Skipping azd provision and deploy because Azure credentials are not configured. Run 'azd pipeline config' to set up this workflow."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "method=none" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Log in with Azure (Federated Credentials)
-        if: ${{ env.AZURE_CLIENT_ID != '' }}
+        if: ${{ steps.azure-auth.outputs.method == 'federated' }}
         run: |
           azd auth login `
             --client-id "$Env:AZURE_CLIENT_ID" `
@@ -42,7 +61,7 @@ jobs:
         shell: pwsh
 
       - name: Log in with Azure (Client Credentials)
-        if: ${{ env.AZURE_CREDENTIALS != '' }}
+        if: ${{ steps.azure-auth.outputs.method == 'client' }}
         run: |
           $info = $Env:AZURE_CREDENTIALS | ConvertFrom-Json -AsHashtable;
           Write-Host "::add-mask::$($info.clientSecret)"
@@ -56,9 +75,11 @@ jobs:
           AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
 
       - name: Provision Infrastructure
+        if: ${{ steps.azure-auth.outputs.configured == 'true' }}
         run: azd provision --no-prompt
         env:
           AZD_INITIAL_ENVIRONMENT_CONFIG: ${{ secrets.AZD_INITIAL_ENVIRONMENT_CONFIG }}
 
       - name: Deploy Application
+        if: ${{ steps.azure-auth.outputs.configured == 'true' }}
         run: azd deploy --no-prompt
