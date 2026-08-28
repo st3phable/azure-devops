@@ -1,24 +1,51 @@
+name: Deploy to Azure
+
 on:
   workflow_dispatch:
   push:
-    # Run when commits are pushed to mainline branch (main or master)
-    # Set this to the mainline branch you are using
     branches:
       - main
-      - master
+  pull_request:
+    branches:
+      - main
 
-# GitHub Actions workflow to deploy to Azure using azd
-# To configure required secrets for connecting to Azure, simply run `azd pipeline config`
+# Do not cancel an in-flight deploy; cancel overlapping PR validation only.
+concurrency:
+  group: azure-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Set up permissions for deploying with secretless Azure federated credentials
-# https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure?tabs=azure-portal%2Clinux#set-up-azure-login-with-openid-connect-authentication
+# OIDC for azd auth login --federated-credential-provider github
+# https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure
 permissions:
   id-token: write
   contents: read
 
 jobs:
-  build:
+  validate:
+    name: Validate template
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install azd
+        uses: Azure/setup-azd@0b7e3a35ab00f2eee7080c845eb39c3f0ebfa553 # v2.4.0
+        with:
+          version: stable
+
+      - name: Confirm azd project
+        run: |
+          test -f azure.yaml
+          azd version
+
+  deploy:
+    name: Provision and deploy
+    if: github.event_name != 'pull_request'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: azure
     env:
       AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
       AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
@@ -27,10 +54,12 @@ jobs:
       AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install azd
-        uses: Azure/setup-azd@v2
+        uses: Azure/setup-azd@0b7e3a35ab00f2eee7080c845eb39c3f0ebfa553 # v2.4.0
+        with:
+          version: stable
 
       - name: Check Azure authentication configuration
         id: azure-auth
@@ -46,40 +75,36 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
             echo "method=client" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::Skipping azd provision and deploy because Azure credentials are not configured. Run 'azd pipeline config' to set up this workflow."
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "method=none" >> "$GITHUB_OUTPUT"
+            echo "::error::Azure credentials are not configured. Run 'azd pipeline config' to set AZURE_CLIENT_ID (OIDC) or AZURE_CREDENTIALS."
+            exit 1
           fi
 
       - name: Log in with Azure (Federated Credentials)
         if: ${{ steps.azure-auth.outputs.method == 'federated' }}
+        shell: bash
         run: |
-          azd auth login `
-            --client-id "$Env:AZURE_CLIENT_ID" `
-            --federated-credential-provider "github" `
-            --tenant-id "$Env:AZURE_TENANT_ID"
-        shell: pwsh
+          azd auth login \
+            --client-id "$AZURE_CLIENT_ID" \
+            --federated-credential-provider "github" \
+            --tenant-id "$AZURE_TENANT_ID"
 
       - name: Log in with Azure (Client Credentials)
         if: ${{ steps.azure-auth.outputs.method == 'client' }}
+        shell: pwsh
+        env:
+          AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
         run: |
-          $info = $Env:AZURE_CREDENTIALS | ConvertFrom-Json -AsHashtable;
+          $info = $Env:AZURE_CREDENTIALS | ConvertFrom-Json -AsHashtable
           Write-Host "::add-mask::$($info.clientSecret)"
-
           azd auth login `
             --client-id "$($info.clientId)" `
             --client-secret "$($info.clientSecret)" `
             --tenant-id "$($info.tenantId)"
-        shell: pwsh
-        env:
-          AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
 
       - name: Provision Infrastructure
-        if: ${{ steps.azure-auth.outputs.configured == 'true' }}
         run: azd provision --no-prompt
         env:
           AZD_INITIAL_ENVIRONMENT_CONFIG: ${{ secrets.AZD_INITIAL_ENVIRONMENT_CONFIG }}
 
       - name: Deploy Application
-        if: ${{ steps.azure-auth.outputs.configured == 'true' }}
         run: azd deploy --no-prompt
